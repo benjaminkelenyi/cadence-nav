@@ -1,0 +1,41 @@
+# Byte-compiled
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.ipynb_checkpoints/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Datasets, checkpoints and caches — never commit these. HM3D alone is ~10 GB.
+data/
+datasets/
+*.glb
+*.navmesh
+*.basis
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.bin
+*.lmdb/
+*.mdb
+hf_cache/
+torch_cache/
+
+# Evaluation output. Keep results/ (small, committed) but not raw run dirs:
+# rendered frames and raw feature dumps are large and regenerable.
+runs/
+*.npy
+*.ply
+frames/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp

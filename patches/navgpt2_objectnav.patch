@@ -1,0 +1,369 @@
+diff --git a/map_nav_src/models/NavGPT_model.py b/map_nav_src/models/NavGPT_model.py
+index 4e67d54..ff8c1dd 100644
+--- a/map_nav_src/models/NavGPT_model.py
++++ b/map_nav_src/models/NavGPT_model.py
+@@ -381,6 +381,49 @@ class NavGPTThought(BertPreTrainedModel):
+                 del self.Blip2InstructNav.t5_model.lm_head
+                 print("[INFO] Removed T5 decoder and LM head to save memory during training.")
+ 
++        # ---- Phase 7.3: LoRA on FlanT5 encoder ----
++        # Applied AFTER the decoder is deleted so PEFT scans only the
++        # encoder for target modules. Backbone params remain frozen +
++        # bfloat16 (set in Blip2T5InstructNav.__init__); adapter params
++        # added in fp32 with requires_grad=True. This is the *only*
++        # place LoRA wrapping happens — keep it here so the freeze /
++        # unfreeze logic below has one consistent source of truth.
++        if getattr(config, "use_lora", False):
++            from peft import LoraConfig, get_peft_model
++            target_modules_list = [
++                t.strip()
++                for t in getattr(config, "lora_target_modules", "q,v").split(",")
++                if t.strip()
++            ]
++            lora_cfg = LoraConfig(
++                r=int(getattr(config, "lora_r", 16)),
++                lora_alpha=int(getattr(config, "lora_alpha", 32)),
++                lora_dropout=float(getattr(config, "lora_dropout", 0.1)),
++                target_modules=target_modules_list,
++                bias="none",
++                task_type="FEATURE_EXTRACTION",
++            )
++            self.Blip2InstructNav.t5_model = get_peft_model(
++                self.Blip2InstructNav.t5_model, lora_cfg)
++            # ---- Gradient checkpointing + input grads on T5 encoder ----
++            # ``enable_input_require_grads()``: required so backward can
++            # reach the LoRA adapter weights inside checkpointed layers.
++            # Verified empirically — without it, LoRA grads are exactly 0.
++            # ``use_reentrant=False``: HF-recommended default; works with
++            # the input grad routing above.
++            # NavGPT's in-place ``inputs_embeds[idx] = ...`` op (line ~599)
++            # is handled by the ``.clone()`` fix below in this same file.
++            self.Blip2InstructNav.t5_model.enable_input_require_grads()
++            self.Blip2InstructNav.t5_model.gradient_checkpointing_enable(
++                gradient_checkpointing_kwargs={"use_reentrant": False})
++            print("[LoRA] gradient checkpointing enabled on T5 (non-reentrant + input grads)")
++            n_trainable = sum(p.numel() for p in
++                              self.Blip2InstructNav.t5_model.parameters()
++                              if p.requires_grad)
++            print(f"[LoRA] T5 encoder wrapped (r={lora_cfg.r}, "
++                  f"alpha={lora_cfg.lora_alpha}, targets={target_modules_list}); "
++                  f"{n_trainable/1e6:.2f}M trainable adapter params")
++
+         # Blip2InstructNav config
+         self.model_type = config.model_type
+         self.load_patch_feature = config.load_patch_feature
+@@ -553,6 +596,14 @@ class NavGPTThought(BertPreTrainedModel):
+             assert (inputs_llm.shape[-1] == inputs_embeds.shape[-1]), f"{inputs_llm.shape[-1]} != {inputs_embeds.shape[-1]}"
+ 
+             inputs_llm = inputs_llm.reshape(-1, inputs_llm.shape[-1]).to(inputs_embeds.dtype)
++            # ``.clone()`` is required when LoRA + gradient_checkpointing are
++            # active: ``inputs_embeds`` then carries requires_grad=True (from
++            # ``enable_input_require_grads`` upstream), and PyTorch forbids
++            # in-place index assignment on a leaf tensor that requires grad.
++            # The clone returns a non-leaf, which accepts the assignment.
++            # No-op for the inference path (clone of a non-grad tensor is
++            # near-free; the version-counter just gets bumped).
++            inputs_embeds = inputs_embeds.clone()
+             inputs_embeds[all_image_indices] = inputs_llm
+ 
+             # SECTION 4: Forward LLM model
+diff --git a/map_nav_src/models/lavis/models/blip2_models/blip2_t5_instruct_nav.py b/map_nav_src/models/lavis/models/blip2_models/blip2_t5_instruct_nav.py
+index d3f1dbc..4b45f23 100644
+--- a/map_nav_src/models/lavis/models/blip2_models/blip2_t5_instruct_nav.py
++++ b/map_nav_src/models/lavis/models/blip2_models/blip2_t5_instruct_nav.py
+@@ -64,6 +64,13 @@ class Blip2T5InstructNav(Blip2Base):
+         num_few_shot_examples=0,
+         few_shot_prob=0,
+         qformer_text_input=True,
++        # ---- Phase 7.3: LoRA fine-tune on T5 encoder ----
++        # Defaults preserve the original frozen-T5 behavior bit-for-bit.
++        use_lora: bool = False,
++        lora_r: int = 16,
++        lora_alpha: int = 32,
++        lora_dropout: float = 0.1,
++        lora_target_modules: str = "q,v",
+     ):
+         """
+         apply_lemmatizer: when set to True, postprocess predict_answers() result with lemmas.
+@@ -125,6 +132,12 @@ class Blip2T5InstructNav(Blip2Base):
+             param.requires_grad = False
+             param.data = param.data.bfloat16()
+ 
++        # Phase 7.3 hook: LoRA wrapping happens externally in
++        # ``NavGPT_model.py::NavGPTThought.__init__`` AFTER the T5 decoder
++        # is deleted, so PEFT only sees the encoder. Kwargs here are
++        # accepted for API completeness but ignored by default.
++        _ = (use_lora, lora_r, lora_alpha, lora_dropout, lora_target_modules)
++
+         self.t5_proj = nn.Linear(
+             self.Qformer.config.hidden_size, self.t5_model.config.hidden_size
+         )
+@@ -763,6 +776,13 @@ class Blip2T5InstructNav(Blip2Base):
+ 
+         qformer_text_input = cfg.get("qformer_text_input", True)
+ 
++        # ---- Phase 7.3: LoRA config (defaults match disabled-LoRA) ----
++        use_lora = cfg.get("use_lora", False)
++        lora_r = cfg.get("lora_r", 16)
++        lora_alpha = cfg.get("lora_alpha", 32)
++        lora_dropout = cfg.get("lora_dropout", 0.1)
++        lora_target_modules = cfg.get("lora_target_modules", "q,v")
++
+         model = cls(
+             vit_model=vit_model,
+             img_size=img_size,
+@@ -779,6 +799,11 @@ class Blip2T5InstructNav(Blip2Base):
+             num_few_shot_examples=num_few_shot_examples,
+             few_shot_prob=few_shot_prob,
+             qformer_text_input=qformer_text_input,
++            use_lora=use_lora,
++            lora_r=lora_r,
++            lora_alpha=lora_alpha,
++            lora_dropout=lora_dropout,
++            lora_target_modules=lora_target_modules,
+         )
+ 
+         # if qformer_text_input:
+diff --git a/map_nav_src/r2r/agent.py b/map_nav_src/r2r/agent.py
+index f70a815..e424307 100644
+--- a/map_nav_src/r2r/agent.py
++++ b/map_nav_src/r2r/agent.py
+@@ -35,18 +35,41 @@ class GMapNavAgent(Seq2SeqAgent):
+         if config.bert_ckpt_file is not None:
+             ckpt_weights = torch.load(config.bert_ckpt_file)['NavGPT']['state_dict']
+             self.NavGPT.load_state_dict(ckpt_weights, strict=False)
+-        
++
+         if config.freeze_qformer:
+             print("[INFO] Freezing the Q-Former.")
+             for name, param in self.NavGPT.llm.Blip2InstructNav.named_parameters():
+                 param.requires_grad = False
+-        
++            # ---- Phase 7.3: re-enable LoRA adapter gradients ----
++            # When --use_lora is set, the freeze loop above accidentally
++            # disables the adapter we just inserted. Re-enable any
++            # parameter whose name contains the LoRA marker ("lora_") so
++            # the adapter is the only path that learns.
++            if getattr(config, "use_lora", False):
++                n_re = 0
++                for name, param in self.NavGPT.llm.Blip2InstructNav.named_parameters():
++                    if "lora_" in name:
++                        param.requires_grad = True
++                        n_re += param.numel()
++                print(f"[LoRA] Re-enabled gradients on adapter params "
++                      f"({n_re/1e6:.2f}M).")
++
+         self.critic = Critic(self.args).to(self.device)
+         # prompt
+         self.prompt = NavGPT_PROMPT
+         # buffer
+         self.scanvp_cands = {}
+ 
++        # Phase 7.3 acceptance check: print the total trainable count so
++        # the launcher can verify it's in the expected 30-40M range.
++        n_total = sum(p.numel() for p in self.NavGPT.parameters()
++                      if p.requires_grad)
++        n_critic = sum(p.numel() for p in self.critic.parameters()
++                       if p.requires_grad)
++        print(f"[trainable] NavGPT: {n_total/1e6:.2f}M, "
++              f"critic: {n_critic/1e6:.2f}M, "
++              f"total: {(n_total + n_critic)/1e6:.2f}M")
++
+     def _construct_candidate_dict(self, rel_angles, rel_dists):
+         ''' Construct candidate dict. '''
+         image_p = '[IMG]<image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image><image>[/IMG]'
+@@ -255,6 +278,77 @@ class GMapNavAgent(Seq2SeqAgent):
+ 
+         return torch.from_numpy(a).to(self.device)
+ 
++    def _teacher_action_objectnav(self, obs, vpids, ended, visited_masks=None):
++        """Phase 7 — DAgger teacher for HM3D ObjectNav.
++
++        The rollout passes ``vpids[i]`` = list of viewpointIds for the
++        i-th batch element's *gmap* (when fusion='global'). Index 0 is
++        the STOP slot; indices 1..N are real viewpoint IDs (visited +
++        current candidates). The teacher's job: pick the index whose
++        viewpoint position is closest (navmesh-geodesic) to any goal
++        viewpoint. If current position is within ``success_radius`` of
++        any goal, pick STOP (index 0).
++
++        Looking up positions: ``obs[i]['vpid_to_pos']`` is a dict
++        populated by ``DynamicGraphTrainEnvBatch`` that maps every
++        known vpid → habitat 3D position. ``visited_masks[i]`` (if
++        provided) lets us skip already-visited viewpoints — matches the
++        R2R teacher's behavior.
++        """
++        from hm3d_objectnav_teacher import (
++            compute_geodesic, nearest_goal_distance,
++        )
++
++        a = np.zeros(len(obs), dtype=np.int64)
++        sr = float(getattr(self.args, "success_radius", 1.0))
++
++        for i, ob in enumerate(obs):
++            if ended[i]:
++                a[i] = self.args.ignoreid
++                continue
++
++            goal_positions = ob.get("goal_positions") or []
++            vpid_to_pos = ob.get("vpid_to_pos") or {}
++            agent_pos = np.asarray(ob["position"], dtype=np.float64)
++
++            if not goal_positions:
++                a[i] = 0  # degenerate: scene has no goal instance
++                continue
++
++            # STOP rule: agent already in the Euclidean success ball.
++            min_eucl = min(
++                float(np.linalg.norm(agent_pos - np.asarray(g)))
++                for g in goal_positions)
++            if min_eucl <= sr:
++                a[i] = 0
++                continue
++
++            # Iterate nav_vpids[i][1:] (skip the STOP slot at index 0),
++            # look up each position, compute geodesic-to-nearest-goal.
++            sim = self.env.sim
++            best_idx, best_dist = self.args.ignoreid, float("inf")
++            this_vpids = vpids[i] if i < len(vpids) else []
++            for j, vpid in enumerate(this_vpids):
++                if j == 0:
++                    continue  # STOP slot
++                if visited_masks is not None and visited_masks[i][j]:
++                    continue  # skip visited
++                pos = vpid_to_pos.get(vpid)
++                if pos is None:
++                    continue
++                d, _ = nearest_goal_distance(sim, pos, goal_positions)
++                if d < best_dist:
++                    best_dist = d
++                    best_idx = j
++
++            if best_idx == self.args.ignoreid:
++                # No reachable candidate → STOP (safe fallback).
++                a[i] = 0
++            else:
++                a[i] = best_idx
++
++        return torch.from_numpy(a).to(self.device)
++
+     def _teacher_action_r4r(
+         self, obs, vpids, ended, visited_masks=None, imitation_learning=False, t=None, traj=None
+     ):
+@@ -440,12 +534,21 @@ class GMapNavAgent(Seq2SeqAgent):
+                     }
+                                         
+             if train_ml is not None:
+-                # Supervised training
+-                nav_targets = self._teacher_action_r4r(
+-                    obs, nav_vpids, ended, 
+-                    visited_masks=nav_inputs['gmap_visited_masks'] if self.args.fusion != 'local' else None,
+-                    imitation_learning=(self.feedback=='teacher'), t=t, traj=traj
+-                )
++                # Supervised training — pick teacher based on dataset.
++                # Phase 7: ObjectNav uses navmesh-pathfinder teacher;
++                # R2R/R4R use precomputed shortest-distance dicts.
++                if getattr(self.args, "expert_policy", "spl") == "objectnav":
++                    nav_targets = self._teacher_action_objectnav(
++                        obs, nav_vpids, ended,
++                        visited_masks=nav_inputs['gmap_visited_masks']
++                            if self.args.fusion != 'local' else None,
++                    )
++                else:
++                    nav_targets = self._teacher_action_r4r(
++                        obs, nav_vpids, ended,
++                        visited_masks=nav_inputs['gmap_visited_masks'] if self.args.fusion != 'local' else None,
++                        imitation_learning=(self.feedback=='teacher'), t=t, traj=traj
++                    )
+ 
+                 IL_loss = self.criterion(nav_logits, nav_targets)
+                 IL_loss = IL_loss * train_ml / (batch_size * self.args.accumulate_grad_step)
+@@ -488,8 +591,22 @@ class GMapNavAgent(Seq2SeqAgent):
+ 
+             # Determine stop actions
+             if self.feedback == 'teacher' or self.feedback == 'sample': # in training
+-                # a_t_stop = [ob['viewpoint'] in ob['gt_end_vps'] for ob in obs]
+-                a_t_stop = [ob['viewpoint'] == ob['gt_path'][-1] for ob in obs]
++                if getattr(self.args, "expert_policy", "spl") == "objectnav":
++                    # ObjectNav STOP signal: current agent position is within
++                    # success_radius (Euclidean) of any goal viewpoint. The
++                    # env populates ``goal_positions`` per episode; mirrors
++                    # the scorer's geometric criterion exactly.
++                    sr = float(getattr(self.args, "success_radius", 1.0))
++                    a_t_stop = []
++                    for ob in obs:
++                        gps = ob.get("goal_positions") or []
++                        pos = np.asarray(ob["position"], dtype=np.float64)
++                        a_t_stop.append(any(
++                            float(np.linalg.norm(pos - np.asarray(g))) <= sr
++                            for g in gps))
++                else:
++                    # a_t_stop = [ob['viewpoint'] in ob['gt_end_vps'] for ob in obs]
++                    a_t_stop = [ob['viewpoint'] == ob['gt_path'][-1] for ob in obs]
+             else:
+                 a_t_stop = a_t == 0
+ 
+@@ -502,6 +619,13 @@ class GMapNavAgent(Seq2SeqAgent):
+                 else:
+                     cpu_a_t.append(nav_vpids[i][a_t[i]])   
+ 
++            # Phase 8.H.3 hook: expose nav_logits + nav_vpids so a
++            # STOP-head override in ``make_equiv_action`` can pick the
++            # best non-STOP candidate when it overrides STOP→CONTINUE.
++            # No-op when the override isn't configured.
++            self._last_nav_logits = nav_logits
++            self._last_nav_vpids = nav_vpids
++
+             # Make action and get the new state
+             self.make_equiv_action(cpu_a_t, gmaps, obs, traj)
+             for i in range(batch_size):
+diff --git a/map_nav_src/r2r/parser.py b/map_nav_src/r2r/parser.py
+index 86baa67..00599f9 100644
+--- a/map_nav_src/r2r/parser.py
++++ b/map_nav_src/r2r/parser.py
+@@ -16,7 +16,20 @@ def parse_args():
+     parser.add_argument('--fusion', choices=['global', 'local', 'dynamic'], default='global')
+     parser.add_argument('--expl_sample', action='store_true', default=False)
+     parser.add_argument('--expl_max_ratio', type=float, default=0.6)
+-    parser.add_argument('--expert_policy', default='spl', choices=['spl', 'ndtw'])
++    parser.add_argument('--expert_policy', default='spl',
++                        choices=['spl', 'ndtw', 'objectnav'],
++                        help="'spl'/'ndtw' = R2R/R4R precomputed dist; "
++                             "'objectnav' = HM3D navmesh teacher (Phase 7).")
++    parser.add_argument('--success_radius', type=float, default=1.0,
++                        help='ObjectNav success radius in m (default 1.0).')
++    # ---- Phase 7.3: LoRA fine-tune flags ----
++    parser.add_argument('--use_lora', action='store_true', default=False,
++                        help='Wrap FlanT5 encoder with PEFT/LoRA adapters.')
++    parser.add_argument('--lora_r', type=int, default=16)
++    parser.add_argument('--lora_alpha', type=int, default=32)
++    parser.add_argument('--lora_dropout', type=float, default=0.1)
++    parser.add_argument('--lora_target_modules', type=str, default='q,v',
++                        help='Comma-separated T5 attention module names.')
+ 
+     # distributional training (single-node, multiple-gpus)
+     parser.add_argument('--world_size', type=int, default=1, help='number of gpus')
+diff --git a/map_nav_src/r2r/prompt_template.py b/map_nav_src/r2r/prompt_template.py
+index c927973..aa2031a 100644
+--- a/map_nav_src/r2r/prompt_template.py
++++ b/map_nav_src/r2r/prompt_template.py
+@@ -6,6 +6,19 @@ The navigable locations are listed below: {candidate};
+ 
+ Please choose the next direction."""
+ 
++
++# NavGPT_OBJECTNAV_PROMPT — used by the dynamic-graph variant (Phase 3 of the
++# Dynamic-Graph NavGPT-2 paper). The {target_object} placeholder is filled with
++# the HM3D ObjectNav category (chair / bed / plant / toilet / tv_monitor / sofa).
++# Same downstream parsing as NavGPT_PROMPT — the wrapper just provides a
++# task-appropriate framing so the policy emits STOP near a candidate target
++# rather than at a graph leaf.
++NavGPT_OBJECTNAV_PROMPT = """You are navigating in an indoor environment to find a {target_object}. [INST]Walk through the rooms and stop when you see a {target_object}.[/INST];
++
++The navigable locations are listed below: {candidate};
++
++Please choose the next direction, or stop if a {target_object} is visible in front of you."""
++
+ PLANNER_PROMPT = """Given the long instruction: {instruction}
+ 
+ Divide the long instruction into action steps with detailed descriptions in the following format:

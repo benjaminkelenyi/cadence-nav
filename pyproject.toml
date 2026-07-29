@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cadence-nav"
+version = "1.0.0"
+description = "Dynamic-graph adapter for zero-shot Object-Goal Navigation with a frozen vision-language policy"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Benjamin Kelenyi", email = "Benjamin.Kelenyi@aut.utcluj.ro" },
+    { name = "Levente Tamas", email = "Levente.Tamas@aut.utcluj.ro" },
+]
+keywords = [
+    "object-goal navigation",
+    "vision-and-language navigation",
+    "frontier exploration",
+    "habitat",
+    "hm3d",
+    "zero-shot",
+]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# Deliberately minimal. habitat-sim is not installable from PyPI (see README) and
+# torch/transformers versions are left to the user's CUDA setup, so neither is
+# pinned here; scripts/stats.py and the figure scripts need none of them.
+dependencies = [
+    "numpy>=1.21",
+    "scikit-learn>=1.0",
+]
+
+[project.optional-dependencies]
+# The perception stack: needed to actually run either evaluation pipeline.
+perception = [
+    "torch>=2.0",
+    "transformers>=4.40,<4.47",
+    "pillow>=9.0",
+    "numpy-quaternion>=2022.4",
+]
+# Figure and table regeneration.
+figures = ["matplotlib>=3.5"]
+# Optional persistent feature cache for the frozen-policy pipeline.
+cache = ["lmdb>=1.3"]
+
+[project.urls]
+Homepage = "https://benjaminkelenyi.github.io/cadence-nav/"
+Repository = "https://github.com/benjaminkelenyi/cadence-nav"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-dir]
+"" = "src"

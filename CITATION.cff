@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: "cadence-nav: dynamic-graph adapter for zero-shot Object-Goal Navigation"
+message: "If you use this software, please cite the paper below."
+type: software
+license: MIT
+repository-code: "https://github.com/benjaminkelenyi/cadence-nav"
+url: "https://benjaminkelenyi.github.io/cadence-nav/"
+authors:
+  - given-names: Benjamin
+    family-names: Kelenyi
+    email: Benjamin.Kelenyi@aut.utcluj.ro
+    affiliation: "Technical University of Cluj-Napoca"
+  - given-names: Levente
+    family-names: Tamas
+    email: Levente.Tamas@aut.utcluj.ro
+    affiliation: "Technical University of Cluj-Napoca"
+preferred-citation:
+  type: conference-paper
+  title: "Cadence-Aware Frontier Re-Detection for Zero-Shot Object-Goal Navigation with a Frozen Vision-Language Policy"
+  year: 2026
+  collection-title: "2026 30th International Conference on System Theory, Control and Computing (ICSTCC)"
+  conference:
+    name: "30th International Conference on System Theory, Control and Computing (ICSTCC)"
+    city: "Iasi"
+    country: RO
+  authors:
+    - given-names: Benjamin
+      family-names: Kelenyi
+      affiliation: "Technical University of Cluj-Napoca"
+    - given-names: Levente
+      family-names: Tamas
+      affiliation: "Technical University of Cluj-Napoca"

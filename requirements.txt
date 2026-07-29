@@ -1,0 +1,24 @@
+# Runtime requirements for both evaluation pipelines.
+#
+# habitat-sim is deliberately absent: it is not on PyPI and must come from conda
+# (see README "Install"). Everything here is importable without it, so
+# `scripts/stats.py --help`, the figure scripts, and `--help` on the evaluation
+# scripts all work on a machine with no simulator.
+
+numpy>=1.21
+scikit-learn>=1.0            # DBSCAN, for clustering frontier cells
+pillow>=9.0
+numpy-quaternion>=2022.4     # Habitat pose maths
+
+# Perception stack. transformers is capped below 4.47: the vendored LAVIS
+# EVA-CLIP-g loader used by the frozen-policy pipeline relies on internals that
+# moved in 4.47. The value-map pipeline is unaffected by the cap.
+torch>=2.0
+transformers>=4.40,<4.47
+
+# Figures and tables.
+matplotlib>=3.5
+
+# Optional: persistent LMDB cache of extracted panorama features. Without it,
+# revisited positions are re-encoded.
+# lmdb>=1.3

@@ -1,0 +1,38 @@
+{
+  "n_episodes": 30,
+  "overall": {
+    "NEAR_MISS": 6,
+    "STOPPED_FAR": 11,
+    "WRONG_ROOM": 5,
+    "SUCCESS": 8
+  },
+  "by_category": {
+    "bed": {
+      "NEAR_MISS": 1,
+      "WRONG_ROOM": 1,
+      "SUCCESS": 3
+    },
+    "chair": {
+      "STOPPED_FAR": 4,
+      "SUCCESS": 2,
+      "WRONG_ROOM": 1
+    },
+    "tv_monitor": {
+      "WRONG_ROOM": 2,
+      "SUCCESS": 3,
+      "STOPPED_FAR": 2
+    },
+    "plant": {
+      "STOPPED_FAR": 1,
+      "NEAR_MISS": 4
+    },
+    "sofa": {
+      "STOPPED_FAR": 3,
+      "NEAR_MISS": 1,
+      "WRONG_ROOM": 1
+    },
+    "toilet": {
+      "STOPPED_FAR": 1
+    }
+  }
+}
